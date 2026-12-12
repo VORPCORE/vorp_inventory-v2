@@ -44,6 +44,13 @@ AddEventHandler('playerDropped', function()
             USERS_AMMO_DATA[_source] = nil
         end
 
+        PLAYER_INVENTORY_SESSIONS[_source] = nil
+        for opener, session in pairs(PLAYER_INVENTORY_SESSIONS) do
+            if session.target == _source then
+                PLAYER_INVENTORY_SESSIONS[opener] = nil
+            end
+        end
+
         local invId = INVENTORY_IN_USE[_source]
 
         if invId then

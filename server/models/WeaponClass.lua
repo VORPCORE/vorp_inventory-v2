@@ -189,9 +189,7 @@ local Weapon <const> = LIB.Class:Create({
 		end,
 		-- when we reload
 		addAmmoToClip        = function(self, type, amount)
-			if not self.ammo[type] then
-				self.ammo[type] = amount
-			end
+			self.ammo[type] = self.ammo[type] or 0
 
 			if self.defaultClipSize > 0 then
 				self.ammo[type] = math.min(self.ammo[type] + amount, self.defaultClipSize)

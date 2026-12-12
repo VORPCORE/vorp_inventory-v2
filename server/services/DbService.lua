@@ -8,7 +8,7 @@ local DBService <const> = {
             end)
         end,
         INVENTORY = function(charIdentifier, inventoryId, cb)
-            MySQL.query("SELECT ic.id, i.item, ci.amount, ic.metadata, ci.created_at, ci.character_id, ci.degradation, ic.durability FROM items_crafted ic\
+            MySQL.query("SELECT ic.id, i.item, ci.amount, ic.metadata, ci.created_at, ci.character_id, ci.degradation, ci.percentage, ic.durability FROM items_crafted ic\
             LEFT JOIN character_inventories ci on ic.id = ci.item_crafted_id\
             LEFT JOIN items i on ic.item_id = i.id WHERE ci.inventory_type = @invType AND ci.character_id = @charid;", { invType = inventoryId, charid = charIdentifier }, function(result)
                 cb(result or {})

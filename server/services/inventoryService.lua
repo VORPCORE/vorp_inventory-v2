@@ -12,6 +12,10 @@ local THROWN_WEAPONS <const>       = {}
 ---@type table<integer, boolean>
 local NEW_PLAYER <const>           = {}
 
+--- CONTAINS WHICH CHARACTER THE CACHED INVENTORY BELONGS TO
+---@type table<string, {charId: integer, ready: boolean}>
+local LOADED_INVENTORIES <const>   = {}
+
 --- CONTAINS PICKUPS DATA
 ---@type table<string, {ITEMS: table<string>, MONEY: table<string>, GOLD: table<string>, ROLL: table<string>}>
 local PICKUPS <const>              = {
@@ -39,6 +43,116 @@ local function getSourceInfo(source)
 	local sourceIdentifier <const> = character.charIdentifier
 	local steamname <const> = GetPlayerName(source) or ""
 	return charname, sourceIdentifier, steamname
+end
+
+local function toAmount(value)
+	local amount <const> = tonumber(value)
+	if not amount or amount <= 0 or amount % 1 ~= 0 then return end
+
+	return math.floor(amount)
+end
+
+local function toCurrency(value)
+	local amount <const> = tonumber(value)
+	if not amount or amount <= 0 or amount == math.huge then return end
+
+	return amount
+end
+
+local function ownsWeapon(character, weapon)
+	return weapon:getPropietary() == character.identifier and weapon:getCharId() == character.charIdentifier
+end
+
+local function getOwnedWeapon(source, weaponId)
+	local character <const> = getCharacter(source)
+	local weapon <const> = weaponId and USERS_WEAPONS.default[weaponId]
+	if not character or not weapon or not ownsWeapon(character, weapon) then return end
+
+	return weapon
+end
+
+local function getCachedItem(invId, itemId)
+	local inventory <const> = USERS_ITEMS[invId]
+	if not inventory then return end
+
+	if CUSTOM_INVENTORIES[invId]:isShared() then
+		return inventory[itemId], inventory
+	end
+
+	for _, userInventory in pairs(inventory) do
+		if userInventory[itemId] then
+			return userInventory[itemId], userInventory
+		end
+	end
+end
+
+local function removeFromInventory(inventory, item, amount)
+	item:quitCount(amount)
+
+	if item:getCount() == 0 then
+		inventory[item:getId()] = nil
+		DB_SERVICE.DELETE.ITEM(item:getOwner(), item:getId())
+	else
+		DB_SERVICE.SET.ITEM_AMOUNT(item:getOwner(), item:getId(), item:getCount())
+	end
+end
+
+local function transferItem(source, target, itemId, amount)
+	local character <const> = getCharacter(source)
+	local targetCharacter <const> = getCharacter(target)
+	if not character or not targetCharacter then return end
+
+	local inventory <const> = USERS_ITEMS.default[character.identifier]
+	local item <const> = inventory and inventory[itemId]
+	if not item or item:getCount() < amount or not USERS_ITEMS.default[targetCharacter.identifier] then return end
+
+	local name <const> = item:getName()
+	local svItem <const> = SERVER_ITEMS[name]
+	if not svItem or not INVENTORY_API.MAIN.CAN_CARRY_ITEM(target, name, amount) then return end
+
+	removeFromInventory(inventory, item, amount)
+
+	local isDegradable <const> = svItem:getMaxDegradation() ~= 0
+	local targetIdentifier <const> = targetCharacter.identifier
+	local targetCharId <const> = targetCharacter.charIdentifier
+	local targetItem = SV_UTILS.ITEMS.GET_ITEM_BY_METADATA("default", targetIdentifier, name, item:getMetadata())
+	local canStack <const> = targetItem and (not isDegradable or (targetItem:getPercentage() == item:getPercentage() and targetItem:getDegradation() == item:getDegradation()))
+
+	if canStack and targetItem:addCount(amount) then
+		DB_SERVICE.SET.ITEM_AMOUNT(targetCharId, targetItem:getId(), targetItem:getCount())
+		return item, targetItem, false
+	end
+
+	DB_SERVICE.CREATE.ITEM(targetCharId, svItem:getId(), amount, item:getMetadata(), name, isDegradable and item:getDegradation() or nil, item:getDurability(), function(craftedItem)
+		targetItem = ITEM:Register({
+			id = craftedItem.id,
+			count = amount,
+			limit = svItem:getLimit(),
+			label = svItem:getLabel(),
+			name = name,
+			type = "item_standard",
+			metadata = item:getMetadata(),
+			canUse = svItem:getCanUse(),
+			canRemove = svItem:getCanRemove(),
+			owner = targetCharId,
+			desc = svItem:getDesc(),
+			group = svItem:getGroup(),
+			rarity = svItem:getRarity(),
+			durability = item:getDurability(),
+			instruction = svItem:getInstruction(),
+			weight = svItem:getWeight(),
+			degradation = item:getDegradation(),
+			percentage = item:getPercentage(),
+			maxDegradation = svItem:getMaxDegradation()
+		})
+	end)
+
+	local targetInventory <const> = USERS_ITEMS.default[targetIdentifier]
+	if targetInventory then
+		targetInventory[targetItem:getId()] = targetItem
+	end
+
+	return item, targetItem, true
 end
 
 -- to update custom inv cache
@@ -84,7 +198,7 @@ local function updateItem(itemcrafted, value, item, charid, isExpired, id, ident
 	end
 end
 
-local function updateItemAmount(id, identifier, amount, itemcraftedid, metadata, name)
+local function updateItemAmount(id, identifier, amount, itemcraftedid, metadata)
 	local isShared <const> = CUSTOM_INVENTORIES[id]:isShared()
 	if isShared then
 		local customInventory <const> = USERS_ITEMS[id]
@@ -109,7 +223,7 @@ local function updateItemAmount(id, identifier, amount, itemcraftedid, metadata,
 			customInventory[itemcraftedid].metadata = metadata
 		end
 	end
-	DB_SERVICE.ASYNC.UPDATE("UPDATE character_inventories SET amount = amount + @amount WHERE item_name = @itemname AND inventory_type = @inventory_type", { amount = amount, itemname = name, inventory_type = id })
+	DB_SERVICE.ASYNC.UPDATE("UPDATE character_inventories SET amount = amount + @amount WHERE item_crafted_id = @itemid AND inventory_type = @inventory_type", { amount = amount, itemid = itemcraftedid, inventory_type = id })
 end
 
 local function updateItemInCustomInventory(id, identifier, itemCraftedId, _, metadata, value, item, charid, isExpired, name)
@@ -129,7 +243,7 @@ local function updateItemInCustomInventory(id, identifier, itemCraftedId, _, met
 	end
 
 	if existingItem then
-		updateItemAmount(id, identifier, value.amount, itemCraftedId, metadata, name)
+		updateItemAmount(id, identifier, value.amount, itemCraftedId, metadata)
 	else
 		local dbCheck = DB_SERVICE.AWAIT.QUERY("SELECT ci.amount, ic.metadata, ic.durability FROM character_inventories ci LEFT JOIN items_crafted ic ON ic.id = ci.item_crafted_id WHERE ci.item_crafted_id = @id AND ci.inventory_type = @invType", { id = itemCraftedId, invType = id })
 		if not dbCheck[1] then
@@ -144,40 +258,8 @@ local function updateItemInCustomInventory(id, identifier, itemCraftedId, _, met
 			durability = dbCheck[1].durability,
 		}
 		updateItem({ id = itemCraftedId }, itemData, item, charid, isExpired, id, identifier)
-		updateItemAmount(id, identifier, value.amount, itemCraftedId, metadata, name)
+		updateItemAmount(id, identifier, value.amount, itemCraftedId, metadata)
 	end
-end
-
-local function CanProceed(item, amount, sourceIdentifier, sourceName)
-	if item.type == "item_weapon" then
-		if not USERS_WEAPONS.default[item.id] then
-			print("Player: " .. sourceName .. " is trying to add weapons to a custom inventory that he does not have, possible Cheat!!")
-			return false
-		end
-		local weaponCount = 0
-		for _, weapon in pairs(USERS_WEAPONS.default) do
-			if weapon.name == item.name then
-				weaponCount = weaponCount + 1
-			end
-		end
-		if weaponCount < amount then
-			print("Player: " .. sourceName .. " is trying to add ammount of weapons to a custom inventory that he does not have, possible Cheat!!")
-			return false
-		end
-	else
-		local inventory = USERS_ITEMS.default[sourceIdentifier]
-		if not inventory or not inventory[item.id] then
-			print("Player: " .. sourceName .. " is trying to add items to a custom inventory that he does not have, possible Cheat!!")
-			return false
-		end
-
-		if inventory[item.id]:getCount() < amount then
-			print("Player: " .. sourceName .. " is trying to add ammount of items to a custom inventory that he does not have, possible Cheat!!")
-			return false
-		end
-	end
-
-	return true
 end
 
 ---@async
@@ -274,6 +356,10 @@ local InventoryService <const> = {
 
 		MONEY = function(target, amount)
 			local _source <const> = source
+			target = tonumber(target)
+			amount = toCurrency(amount)
+			if not target or not amount then return end
+
 			if target == _source then
 				return CORE.NotifyRightTip(_source, LANG.cantgiveyourself, 5000)
 			end
@@ -287,7 +373,7 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
-			local sourceMoney <const> = sourceCharacter.money
+			local sourceMoney = sourceCharacter.money
 			local charid <const> = sourceCharacter.charIdentifier
 			if not INVENTORY_SERVICE.IS_NEW_PLAYER(_source, charid) then
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
@@ -313,11 +399,11 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
+			sourceMoney = sourceCharacter.money
 			if sourceMoney < amount then
 				CORE.NotifyRightTip(_source, LANG.NotEnoughMoney, 3000)
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
-
 
 			sourceCharacter.removeCurrency(0, amount)
 			targetCharacter.addCurrency(0, amount)
@@ -337,6 +423,10 @@ local InventoryService <const> = {
 
 		GOLD = function(target, amount)
 			local _source <const> = source
+			target = tonumber(target)
+			amount = toCurrency(amount)
+			if not target or not amount then return end
+
 			if target == _source then
 				return CORE.NotifyRightTip(_source, LANG.cantgiveyourself, 5000)
 			end
@@ -398,6 +488,9 @@ local InventoryService <const> = {
 
 		WEAPON = function(weaponId, target)
 			local _source = source
+			target = tonumber(target)
+			if not target then return end
+
 			if target == _source then
 				return CORE.NotifyRightTip(_source, LANG.cantgiveyourself, 5000)
 			end
@@ -405,7 +498,7 @@ local InventoryService <const> = {
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) then return end
 			SV_UTILS.PROCESS.ADD_USER(_source)
 
-			if not USERS_WEAPONS.default[weaponId] then
+			if not getOwnedWeapon(_source, weaponId) then
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
@@ -428,7 +521,7 @@ local InventoryService <const> = {
 		end,
 
 		WEAPON_TARGET = function(target, weaponId, source)
-			local weapon = USERS_WEAPONS.default[weaponId]
+			local weapon = getOwnedWeapon(source, weaponId)
 			if not weapon then return SV_UTILS.PROCESS.REMOVE_USER(source) end
 
 			local targetCharacter <const> = getCharacter(target)
@@ -489,19 +582,20 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(source)
 			end
 
-			weapon = USERS_WEAPONS.default[weaponId]
+			weapon = getOwnedWeapon(source, weaponId)
 			if not weapon then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return print("Player", GetPlayerName(source), "tried to give a weapon that he no longer had it possible exploit!!")
 			end
 
 			local weaponcomps <const> = weapon:getAllComponents()
-			weapon:setPropietary('')
 
 			local ammo <const>       = weapon:getAllAmmo()
 			local components <const> = {}
 
-			INVENTORY_API.MAIN.ADD_WEAPON(target, weaponName, ammo, components, weaponcomps, nil, weaponId)
+			if not INVENTORY_API.MAIN.ADD_WEAPON(target, weaponName, ammo, components, weaponcomps, nil, weaponId) then
+				return SV_UTILS.PROCESS.REMOVE_USER(source)
+			end
 			INVENTORY_API.MAIN.DELETE_WEAPON(source, weaponId)
 			TriggerClientEvent("vorpCoreClient:subWeapon", source, weaponId)
 
@@ -527,6 +621,10 @@ local InventoryService <const> = {
 
 		ITEM = function(itemId, amount, target)
 			local _source = source
+			target = tonumber(target)
+			amount = toAmount(amount)
+			if not target or not amount then return end
+
 			if target == _source then
 				return CORE.NotifyRightTip(_source, LANG.cantgiveyourself, 5000)
 			end
@@ -553,8 +651,8 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
-			local item = sourceInventory[itemId]
-			local itemName = item:getName()
+			local item <const> = sourceInventory[itemId]
+			local itemName <const> = item:getName()
 
 			local canCarryItems <const> = INVENTORY_API.MAIN.CAN_CARRY_ITEM_AMOUNT(target, amount)
 			local canCarryItem <const> = INVENTORY_API.MAIN.CAN_CARRY_ITEM(target, itemName, amount)
@@ -568,97 +666,23 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
-			item = sourceInventory[itemId]
-			if not item then
+			local givenItem <const>, receivedItem <const>, isNewItem <const> = transferItem(_source, target, itemId, amount)
+			if not givenItem then
 				SV_UTILS.PROCESS.REMOVE_USER(_source)
-				return print("Player", GetPlayerName(_source), "tried to give an item that he no longer had it possible exploit!!")
+				return print("Player", GetPlayerName(_source), "tried to give an item that he no longer had or the target cannot carry")
 			end
 
-			local itemMetadata = item:getMetadata()
-			local svItem = SERVER_ITEMS[itemName]
-			if not svItem or not item then
-				return SV_UTILS.PROCESS.REMOVE_USER(_source)
+			TriggerClientEvent("vorpInventory:receiveItem", target, itemName, receivedItem:getId(), amount, receivedItem:getMetadata(), receivedItem:getDegradation(), receivedItem:getPercentage(), receivedItem:getDurability())
+			TriggerClientEvent("vorpInventory:removeItem", _source, givenItem:getId(), amount)
+			TriggerEvent("vorp_inventory:Server:OnItemRemoved", { name = itemName, count = amount, metadata = givenItem:getMetadata() }, _source)
+			if isNewItem then
+				TriggerEvent("vorp_inventory:Server:OnItemCreated", { name = itemName, count = amount, metadata = receivedItem:getMetadata() }, target)
 			end
 
-			if item:getCount() < amount then
-				SV_UTILS.PROCESS.REMOVE_USER(_source)
-				return print("tried to give more than you have possible cheat", GetPlayerName(_source))
-			end
+			local label <const> = SERVER_ITEMS[itemName]:getMetadata()?.label or SERVER_ITEMS[itemName]:getLabel()
+			CORE.NotifyRightTip(_source, LANG.yougive .. amount .. LANG.of .. label, 2000)
+			CORE.NotifyRightTip(target, LANG.youreceive .. amount .. LANG.of .. label, 2000)
 
-
-			local function updateClient(addedItem)
-				TriggerClientEvent("vorpInventory:receiveItem", target, itemName, addedItem:getId(), amount, item:getMetadata(), item:getDegradation(), item:getPercentage(), item:getDurability())
-				TriggerClientEvent("vorpInventory:removeItem", _source, item:getId(), amount)
-
-				local data = { name = itemName, count = amount, metadata = itemMetadata }
-				TriggerEvent("vorp_inventory:Server:OnItemRemoved", data, _source)
-
-				if item:getCount() - amount <= 0 then
-					DB_SERVICE.DELETE.ITEM(charid, item:getId())
-					sourceInventory[item:getId()] = nil
-				else
-					item:quitCount(amount)
-					DB_SERVICE.SET.ITEM_AMOUNT(charid, item:getId(), item:getCount())
-				end
-
-				local label = svItem:getMetadata()?.label or svItem:getLabel()
-				CORE.NotifyRightTip(_source, LANG.yougive .. amount .. LANG.of .. label, 2000)
-				CORE.NotifyRightTip(target, LANG.youreceive .. amount .. LANG.of .. label, 2000)
-			end
-
-
-			local function createItem()
-				local isExpired <const> = svItem:getMaxDegradation() ~= 0 and item:getDegradation() or nil
-				DB_SERVICE.CREATE.ITEM(targetCharId, svItem:getId(), amount, item:getMetadata(), itemName, isExpired, item:getDurability(), function(craftedItem)
-					local targetItem <const> = ITEM:Register({
-						id = craftedItem.id,
-						count = amount,
-						limit = svItem:getLimit(),
-						label = svItem:getLabel(),
-						name = itemName,
-						type = "item_standard",
-						metadata = item:getMetadata(),
-						canUse = svItem:getCanUse(),
-						canRemove = svItem:getCanRemove(),
-						owner = targetCharId,
-						desc = svItem:getDesc(),
-						group = svItem:getGroup(),
-						rarity = svItem:getRarity(),
-						durability = item:getDurability(),
-						instruction = svItem:getInstruction(),
-						weight = svItem:getWeight(),
-						degradation = item:getDegradation(),
-						percentage = item:getPercentage(),
-						maxDegradation = svItem:getMaxDegradation()
-					})
-
-					targetInventory[craftedItem.id] = targetItem
-
-					updateClient(targetItem)
-					local data <const> = { name = targetItem:getName(), count = amount, metadata = targetItem:getMetadata() }
-					TriggerEvent("vorp_inventory:Server:OnItemCreated", data, target)
-				end)
-			end
-
-			local targetItem <const> = SV_UTILS.ITEMS.GET_ITEM_BY_METADATA("default", targetCharacter.identifier, itemName, item:getMetadata())
-			if targetItem then
-				if svItem:getMaxDegradation() == 0 then
-					targetItem:addCount(amount)
-					DB_SERVICE.SET.ITEM_AMOUNT(targetCharId, targetItem:getId(), targetItem:getCount())
-					updateClient(targetItem)
-				else
-					-- needs check hereif they match
-					if targetItem:getPercentage() == item:getPercentage() and targetItem:getDegradation() == item:getDegradation() then
-						targetItem:addCount(amount)
-						DB_SERVICE.SET.ITEM_AMOUNT(targetCharId, targetItem:getId(), targetItem:getCount())
-						updateClient(targetItem)
-					else
-						createItem()
-					end
-				end
-			else
-				createItem()
-			end
 			local charname, _, steamname = character.firstname .. ' ' .. character.lastname, character.identifier, GetPlayerName(_source) or ""
 			local charname2, _, steamname2 = targetCharacter.firstname .. ' ' .. targetCharacter.lastname, targetCharacter.identifier, GetPlayerName(target) or ""
 			local description = "**" .. LANG.WebHookLang.amount .. "**: `" .. amount .. "`\n **" .. LANG.WebHookLang.item .. "** : `" .. itemName .. "`" .. "\n**" .. LANG.WebHookLang.charname .. ":** `" .. charname .. "` \n**" .. LANG.WebHookLang.Steamname .. "** `" .. steamname .. "` \n**" .. LANG.to .. "** `" .. charname2 .. "`\n**" .. LANG.WebHookLang.Steamname .. "** `" .. steamname2 .. "` \n"
@@ -675,6 +699,10 @@ local InventoryService <const> = {
 
 		AMMO = function(ammotype, amount, target, maxcount)
 			local _source = source
+			target = tonumber(target)
+			amount = toAmount(amount)
+			if not target or not amount then return end
+
 			if target == _source then
 				return CORE.NotifyRightTip(_source, LANG.cantgiveyourself, 5000)
 			end
@@ -712,11 +740,11 @@ local InventoryService <const> = {
 				return CORE.NotifyRightTip(_source, LANG.amountGreaterThanMaxAllowed, 2000)
 			end
 
-			local userAmmoData <const> = USERS_AMMO_DATA[_source]
-			local targetAmmoData <const> = USERS_AMMO_DATA[target]
+			local userAmmoData = USERS_AMMO_DATA[_source]
+			local targetAmmoData = USERS_AMMO_DATA[target]
 			if not userAmmoData or not targetAmmoData then return SV_UTILS.PROCESS.REMOVE_USER(_source) end
 
-			local player1ammo <const> = userAmmoData.ammo[ammotype]
+			local player1ammo = userAmmoData.ammo[ammotype]
 			if not player1ammo then
 				SV_UTILS.PROCESS.REMOVE_USER(_source)
 				return CORE.NotifyRightTip(_source, LANG.noAmmoOfThisType .. ammotype, 2000)
@@ -743,8 +771,19 @@ local InventoryService <const> = {
 				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
 
-			userAmmoData.ammo[ammotype] = math.max(0, player1ammo - amount)
-			targetAmmoData.ammo[ammotype] = math.max(0, player2ammo + amount)
+			userAmmoData = USERS_AMMO_DATA[_source]
+			targetAmmoData = USERS_AMMO_DATA[target]
+			if not userAmmoData or not targetAmmoData then return SV_UTILS.PROCESS.REMOVE_USER(_source) end
+
+			player1ammo = userAmmoData.ammo[ammotype] or 0
+			player2ammo = targetAmmoData.ammo[ammotype] or 0
+			if amount > player1ammo or (player2ammo + amount) > SHARED_DATA.MAX_AMMO[ammotype] then
+				CORE.NotifyRightTip(_source, LANG.notenoughammo, 2000)
+				return SV_UTILS.PROCESS.REMOVE_USER(_source)
+			end
+
+			userAmmoData.ammo[ammotype] = player1ammo - amount
+			targetAmmoData.ammo[ammotype] = player2ammo + amount
 			local charidentifier <const> = userAmmoData.charidentifier
 			local charidentifier2 <const> = targetAmmoData.charidentifier
 
@@ -795,10 +834,11 @@ local InventoryService <const> = {
 				end
 
 				local info = { degradation = pickup.degradation, isPickup = true, durability = pickup.durability }
+				PICKUPS.ITEMS[data.uid] = nil
 				INVENTORY_SERVICE.ITEM.ADD(_source, "default", pickup.name, pickup.amount, pickup.metadata, info, function(_item)
-					if _item and PICKUPS.ITEMS[data.uid] then
-						PICKUPS.ITEMS[data.uid] = nil
-
+					if not _item then
+						PICKUPS.ITEMS[data.uid] = pickup
+					else
 						TriggerClientEvent("vorpInventory:sharePickupClient", -1, data, 2)
 						TriggerClientEvent("vorpInventory:receiveItem", _source,
 							_item:getName(),
@@ -1038,7 +1078,7 @@ local InventoryService <const> = {
 				return callback(false)
 			end
 
-			local weapon <const> = USERS_WEAPONS.default[data.id]
+			local weapon <const> = getOwnedWeapon(source, data.id)
 			if not weapon then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
@@ -1076,13 +1116,24 @@ local InventoryService <const> = {
 				color = CONFIG.LOGS.colordropedwep,
 			})
 
-			data.type = "item_weapon"
-			shareData(data)
+			shareData({
+				type = "item_weapon",
+				name = weapon:getName(),
+				obj = data.obj,
+				amount = 1,
+				isItem = 0,
+				position = data.position,
+				rotation = data.rotation,
+				id = data.id,
+			})
 			SV_UTILS.PROCESS.REMOVE_USER(source)
 			return callback(true)
 		end,
 
 		SHARE_ITEM = function(source, callback, data)
+			local amount <const> = toAmount(data.amount)
+			if not amount then return callback(false) end
+
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(source) then
 				return callback(false)
 			end
@@ -1111,26 +1162,26 @@ local InventoryService <const> = {
 				return callback(false)
 			end
 
-			if data.amount > item:getCount() then
+			if amount > item:getCount() then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
 			end
 
-			local result <const> = INVENTORY_SERVICE.ITEM.REMOVE(source, "default", data.id, data.amount)
+			local result <const> = INVENTORY_SERVICE.ITEM.REMOVE(source, "default", data.id, amount)
 			if not result then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
 			end
 
 			if CONFIG.PICKUPS.DELETE_ON_DROP.ITEM then
-				TriggerClientEvent("vorpInventory:removeItem", source, data.id, data.amount)
+				TriggerClientEvent("vorpInventory:removeItem", source, data.id, amount)
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(true)
 			end
 
 			local charname <const> = character.firstname .. ' ' .. character.lastname
 			local steamname <const> = GetPlayerName(source) or ""
-			local description = "**" .. LANG.WebHookLang.amount .. "** `" .. data.amount .. "`\n **" .. LANG.WebHookLang.itemDrop .. "**: `" .. data.name .. "`" .. "\n**" .. LANG.WebHookLang.charname .. ":** `" .. charname .. "`\n**" .. LANG.WebHookLang.Steamname .. "** `" .. steamname .. "`"
+			local description = "**" .. LANG.WebHookLang.amount .. "** `" .. amount .. "`\n **" .. LANG.WebHookLang.itemDrop .. "**: `" .. item:getName() .. "`" .. "\n**" .. LANG.WebHookLang.charname .. ":** `" .. charname .. "`\n**" .. LANG.WebHookLang.Steamname .. "** `" .. steamname .. "`"
 
 			SV_UTILS.DISCORD_LOG({
 				source = source,
@@ -1140,16 +1191,27 @@ local InventoryService <const> = {
 				webhook = CONFIG.LOGS.webhook,
 				color = CONFIG.LOGS.coloritemDrop,
 			})
-			data.type = "item_standard"
-			data.metadata = item:getMetadata() -- for client label name
-			data.degradation = item:getDegradation()
-			data.durability = item:getDurability()
-			shareData(data)
+			shareData({
+				type = "item_standard",
+				name = item:getName(),
+				obj = data.obj,
+				amount = amount,
+				isItem = 1,
+				position = data.position,
+				rotation = data.rotation,
+				id = data.id,
+				metadata = item:getMetadata(), -- for client label name
+				degradation = item:getDegradation(),
+				durability = item:getDurability(),
+			})
 			SV_UTILS.PROCESS.REMOVE_USER(source)
 			return callback(true)
 		end,
 
 		SHARE_MONEY = function(source, callback, data)
+			local amount <const> = toCurrency(data.amount)
+			if not amount then return callback(false) end
+
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(source) then
 				return callback(false)
 			end
@@ -1161,12 +1223,12 @@ local InventoryService <const> = {
 				return callback(false)
 			end
 
-			if data.amount > character.money then
+			if amount > character.money then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
 			end
 
-			character.removeCurrency(0, data.amount)
+			character.removeCurrency(0, amount)
 
 			if CONFIG.PICKUPS.DELETE_ON_DROP.MONEY then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
@@ -1174,12 +1236,12 @@ local InventoryService <const> = {
 			end
 
 			local uid <const> = SV_UTILS.GENERATE_UNIQUE_ID()
-			TriggerClientEvent("vorpInventory:shareMoneyPickupClient", -1, data.handle, data.amount, data.position, uid, 1, data.rotation)
+			TriggerClientEvent("vorpInventory:shareMoneyPickupClient", -1, data.handle, amount, data.position, uid, 1, data.rotation)
 
 			PICKUPS.MONEY[uid] = {
 				name = LANG.inventorymoneylabel,
 				obj = data.handle,
-				amount = data.amount,
+				amount = amount,
 				coords = data.position,
 				uuid = uid
 			}
@@ -1200,6 +1262,9 @@ local InventoryService <const> = {
 		end,
 
 		SHARE_GOLD = function(source, callback, data)
+			local amount <const> = toCurrency(data.amount)
+			if not amount then return callback(false) end
+
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(source) then
 				return callback(false)
 			end
@@ -1211,12 +1276,12 @@ local InventoryService <const> = {
 				return callback(false)
 			end
 
-			if data.amount > character.gold then
+			if amount > character.gold then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
 			end
 
-			character.removeCurrency(1, data.amount)
+			character.removeCurrency(1, amount)
 
 			if CONFIG.PICKUPS.DELETE_ON_DROP.GOLD then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
@@ -1224,12 +1289,12 @@ local InventoryService <const> = {
 			end
 
 			local uid <const> = SV_UTILS.GENERATE_UNIQUE_ID()
-			TriggerClientEvent("vorpInventory:shareGoldPickupClient", -1, data.handle, data.amount, data.position, uid, 1, data.rotation)
+			TriggerClientEvent("vorpInventory:shareGoldPickupClient", -1, data.handle, amount, data.position, uid, 1, data.rotation)
 
 			PICKUPS.GOLD[uid] = {
 				name = LANG.inventorygoldlabel,
 				obj = data.handle,
-				amount = data.amount,
+				amount = amount,
 				inRange = false,
 				coords = data.position,
 				uuid = uid
@@ -1251,6 +1316,9 @@ local InventoryService <const> = {
 		end,
 
 		SHARE_ROLL = function(source, callback, data)
+			local amount <const> = toCurrency(data.amount)
+			if not amount then return callback(false) end
+
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(source) then
 				return callback(false)
 			end
@@ -1262,12 +1330,12 @@ local InventoryService <const> = {
 				return callback(false)
 			end
 
-			if data.amount > character.rol then
+			if amount > character.rol then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
 				return callback(false)
 			end
 
-			character.removeCurrency(2, data.amount)
+			character.removeCurrency(2, amount)
 
 			if CONFIG.PICKUPS.DELETE_ON_DROP.ROLL then
 				SV_UTILS.PROCESS.REMOVE_USER(source)
@@ -1275,12 +1343,12 @@ local InventoryService <const> = {
 			end
 
 			local uid <const> = SV_UTILS.GENERATE_UNIQUE_ID()
-			TriggerClientEvent("vorpInventory:shareRollPickupClient", -1, data.handle, data.amount, data.position, uid, 1, data.rotation)
+			TriggerClientEvent("vorpInventory:shareRollPickupClient", -1, data.handle, amount, data.position, uid, 1, data.rotation)
 
 			PICKUPS.ROLL[uid] = {
 				name = LANG.inventoryrolllabel or "Roll",
 				obj = data.handle,
-				amount = data.amount,
+				amount = amount,
 				inRange = false,
 				coords = data.position,
 				uuid = uid
@@ -1310,15 +1378,15 @@ local InventoryService <const> = {
 			if not sourceCharacter then return end
 
 			local itemId <const> = data.id
-			local itemName <const> = data.item
 			local identifier <const> = sourceCharacter.identifier
 			local userInventory <const> = USERS_ITEMS.default[identifier]
 
-			local svItem = SV_UTILS.ITEMS.DOES_ITEM_EXIST(itemName, "UseItem")
-			if not svItem then return end
+			local item <const> = userInventory and userInventory[itemId]
+			if not item then return end
 
-			local item = userInventory[itemId]
-			if not item or not USABLE_ITEMS[itemName] then return end
+			local itemName <const> = item:getName()
+			local svItem = SV_UTILS.ITEMS.DOES_ITEM_EXIST(itemName, "UseItem")
+			if not svItem or not USABLE_ITEMS[itemName] then return end
 
 			local arguments <const> = {
 				source = _source,
@@ -1381,22 +1449,14 @@ local InventoryService <const> = {
 			if not userInventory then return false end
 
 			local item <const> = userInventory[itemId]
-			if not item then return false end
+			if not item or amount <= 0 or amount > item:getCount() then return false end
 
-			if amount <= item:getCount() then
-				item:quitCount(amount)
+			if invId == "default" and item:getCount() == amount then
+				local data = { name = item:getName(), count = amount, metadata = item:getMetadata() }
+				TriggerEvent("vorp_inventory:Server:OnItemRemoved", data, _source)
 			end
 
-			if item:getCount() == 0 then
-				if invId == "default" then
-					local data = { name = item:getName(), count = amount, metadata = item:getMetadata() }
-					TriggerEvent("vorp_inventory:Server:OnItemRemoved", data, _source)
-				end
-				userInventory[itemId] = nil
-				DB_SERVICE.DELETE.ITEM(item:getOwner(), itemId)
-			else
-				DB_SERVICE.SET.ITEM_AMOUNT(item:getOwner(), itemId, item:getCount())
-			end
+			removeFromInventory(userInventory, item, amount)
 
 			return true
 		end,
@@ -1420,7 +1480,7 @@ local InventoryService <const> = {
 				local isExpired <const> = degrade ~= 0 and os.time() or nil
 				local promise <const> = promise.new()
 
-				DB_SERVICE.CREATE.ITEM(charIdentifier, svItem:getId(), amount, metadata, name, isExpired, svItem:getDurability(), function(craftedItem)
+				DB_SERVICE.CREATE.ITEM(charIdentifier, svItem:getId(), amount, metadata, name, isExpired, data.durability or svItem:getDurability(), function(craftedItem)
 					local item <const> = ITEM:Register({
 						id = craftedItem.id,
 						count = amount,
@@ -1558,10 +1618,10 @@ local InventoryService <const> = {
 
 	WEAPON = {
 		USED = function(id, used, used2)
-			local userWeapons <const> = USERS_WEAPONS.default
-			if not userWeapons[id] then return end
+			local weapon <const> = getOwnedWeapon(source, id)
+			if not weapon then return end
 
-			if userWeapons[id]:getUsed() == used and userWeapons[id]:getUsed2() == used2 then
+			if weapon:getUsed() == used and weapon:getUsed2() == used2 then
 				return
 			end
 
@@ -1569,8 +1629,8 @@ local InventoryService <const> = {
 			local params <const> = { used = used and 1 or 0, used2 = used2 and 1 or 0, id = id }
 			DB_SERVICE.ASYNC.UPDATE(query, params)
 
-			userWeapons[id]:setUsed(used)
-			userWeapons[id]:setUsed2(used2)
+			weapon:setUsed(used)
+			weapon:setUsed2(used2)
 		end,
 
 		ADD = function(source, weaponId, setUsed)
@@ -1601,7 +1661,7 @@ local InventoryService <const> = {
 			for weaponId, value in pairs(weaponsUpdate) do
 				if value.fired > 0 then
 					if userAmmoData.ammo[value.ammoTypeName] then
-						local weapon <const> = USERS_WEAPONS.default[weaponId]
+						local weapon <const> = getOwnedWeapon(_source, weaponId)
 						if weapon then
 							weapon:subAmmoFromClip(value.ammoTypeName, value.fired)
 						end
@@ -1614,8 +1674,10 @@ local InventoryService <const> = {
 			local _source <const> = source
 			local weaponId <const> = data.weaponId
 			local ammoType <const> = data.ammoType
-			local amount <const> = data.amount
-			local weapon <const> = USERS_WEAPONS.default[weaponId]
+			local amount = toAmount(data.amount)
+			if not amount then return end
+
+			local weapon <const> = getOwnedWeapon(_source, weaponId)
 			if not weapon then return print("weapon not found :", weaponId) end
 
 			local userAmmoData <const> = USERS_AMMO_DATA[_source]
@@ -1625,8 +1687,12 @@ local InventoryService <const> = {
 				return print("cant take more than max clip size :", "for weapon :", weapon:getName())
 			end
 
+			local beltAmount <const> = userAmmoData.ammo[ammoType] or 0
+			amount = math.min(amount, beltAmount)
+			if amount <= 0 then return end
+
 			weapon:addAmmoToClip(ammoType, amount)
-			userAmmoData.ammo[ammoType] = math.max(0, userAmmoData.ammo[ammoType] - amount)
+			userAmmoData.ammo[ammoType] = beltAmount - amount
 		end,
 
 
@@ -1657,7 +1723,7 @@ local InventoryService <const> = {
 			local _source <const> = source
 			local weaponId <const> = data.weaponId
 			local ammoType <const> = data.ammoType
-			local weapon <const> = USERS_WEAPONS.default[weaponId]
+			local weapon <const> = getOwnedWeapon(_source, weaponId)
 			if not weapon then return print("weapon not found :", weaponId) end
 
 			local userAmmoData <const> = USERS_AMMO_DATA[_source]
@@ -1679,11 +1745,13 @@ local InventoryService <const> = {
 
 		ADD_BULLET = function(ammotype, amount, weaponid)
 			local _source <const> = source
+			amount = toAmount(amount)
+			if not amount then return end
 
 			local sourceCharacter <const> = getCharacter(_source)
 			if not sourceCharacter then return print("source character not found :", _source) end
 
-			local weapon <const> = USERS_WEAPONS.default[weaponid]
+			local weapon <const> = getOwnedWeapon(_source, weaponid)
 			if not weapon then return print("weapon not found :", weaponid) end
 			local weaponName <const> = weapon:getName()
 
@@ -1695,7 +1763,7 @@ local InventoryService <const> = {
 				return
 			end
 
-			if weapon:getAmmo(ammotype) == 0 then
+			if not weapon:getAmmo(ammotype) or weapon:getAmmo(ammotype) == 0 then
 				return print("weapon does not have any ammo on server to remove from :", weaponName)
 			end
 
@@ -1741,7 +1809,7 @@ local InventoryService <const> = {
 			end
 
 			-- does weapon belong to user
-			if userWeapons:getPropietary() ~= character.identifier then
+			if not ownsWeapon(character, userWeapons) then
 				print("Weapon does not belong to user")
 				return cb(false)
 			end
@@ -1759,6 +1827,13 @@ local InventoryService <const> = {
 				return cb(false)
 			end
 
+			local weaponComponents <const> = SHARED_DATA.WEAPONS[userWeapons:getName()]?.Components
+			local allowedComponents <const> = weaponComponents and weaponComponents[category]
+			if item:getName() ~= component or not allowedComponents or not allowedComponents[component] then
+				print("Component does not match the item or the weapon")
+				return cb(false)
+			end
+
 			local comps <const> = userWeapons:getAllComponents()
 			local existing <const> = comps[category]
 			if existing then
@@ -1767,8 +1842,8 @@ local InventoryService <const> = {
 			end
 
 			-- remove item from inventory
-			INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, itemId)
 			userWeapons:addComponent(component, category)
+			INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, itemId)
 
 			return cb(true)
 		end,
@@ -1793,14 +1868,18 @@ local InventoryService <const> = {
 			end
 
 			-- does weapon belong to user
-			if userWeapons:getPropietary() ~= character.identifier then
+			if not ownsWeapon(character, userWeapons) then
 				print("Weapon does not belong to user")
 				return cb(false)
 			end
 
-			-- remove item from inventory
-			INVENTORY_API.MAIN.ADD_ITEM(source, component, 1, {})
+			if not category or not component or userWeapons:getAllComponents()[category] ~= component then
+				print("Weapon does not have this component")
+				return cb(false)
+			end
+
 			userWeapons:removeComponent(component, category)
+			INVENTORY_API.MAIN.ADD_ITEM(source, component, 1, {})
 			return cb(true)
 		end,
 
@@ -1810,7 +1889,7 @@ local InventoryService <const> = {
 
 			for id, data in pairs(updates) do
 				local weaponId <const> = tonumber(id) or id
-				local weapon <const> = USERS_WEAPONS.default[weaponId]
+				local weapon <const> = getOwnedWeapon(_source, weaponId)
 
 				if weapon and (weapon:getUsed() or weapon:getUsed2()) and weapon.canDegrade then
 					weapon:updateStatus(data)
@@ -1839,7 +1918,7 @@ local InventoryService <const> = {
 			local character = CORE.getUser(source)?.getUsedCharacter
 			if not character then return cb(false) end
 
-			if userWeapons:getPropietary() ~= character.identifier then
+			if not ownsWeapon(character, userWeapons) then
 				return cb(false)
 			end
 
@@ -1865,6 +1944,8 @@ local InventoryService <const> = {
 			if not userAmmoData then return end
 
 			for ammoType, amount in pairs(ammoinfo.ammo) do
+				if type(amount) ~= "number" or amount ~= amount then return end
+
 				if not userAmmoData.ammo[ammoType] then
 					return print("ammotype not found :", ammoType)
 				end
@@ -1873,11 +1954,7 @@ local InventoryService <const> = {
 					return print("amount is greater than what we have :", amount, "we have :", userAmmoData.ammo[ammoType], "ammo type :", ammoType, "possible cheat!!", GetPlayerName(_source))
 				end
 
-				if amount <= 0 then
-					userAmmoData.ammo[ammoType] = nil
-				end
-
-				userAmmoData.ammo[ammoType] = math.min(amount, SHARED_DATA.MAX_AMMO_BELT[ammoType])
+				userAmmoData.ammo[ammoType] = math.max(0, math.min(amount, SHARED_DATA.MAX_AMMO_BELT[ammoType]))
 			end
 		end,
 
@@ -1949,6 +2026,25 @@ local InventoryService <const> = {
 			if not sourceIdentifier then return print("steam identifier not found for source :", _source) end
 			local sourceCharId <const> = sourceCharacter.charIdentifier
 
+			local userWeapons <const> = {}
+			for _, weapon in pairs(USERS_WEAPONS.default) do
+				if weapon.propietary == sourceIdentifier and weapon.charId == sourceCharId and weapon.currInv == "default" and weapon.dropped == 0 then
+					userWeapons[#userWeapons + 1] = weapon
+				end
+			end
+
+			local loaded <const> = LOADED_INVENTORIES[sourceIdentifier]
+			if loaded and loaded.charId == sourceCharId then
+				if loaded.ready then
+					TriggerClientEvent("vorpInventory:giveInventory", _source, msgpack.pack(USERS_ITEMS.default[sourceIdentifier]))
+					TriggerClientEvent("vorpInventory:giveLoadout", _source, userWeapons)
+				end
+				return
+			end
+
+			local loading <const> = { charId = sourceCharId, ready = false }
+			LOADED_INVENTORIES[sourceIdentifier] = loading
+
 			local characterInventory <const> = {}
 
 			DB_SERVICE.GET.INVENTORY(sourceCharId, "default", function(inventory)
@@ -2005,18 +2101,14 @@ local InventoryService <const> = {
 						characterInventory[item.id] = itemObj
 					end
 				end
+				if LOADED_INVENTORIES[sourceIdentifier] ~= loading then return end
+
 				USERS_ITEMS.default[sourceIdentifier] = characterInventory
+				loading.ready = true
 				local data <const> = msgpack.pack(characterInventory)
 				TriggerClientEvent("vorpInventory:giveInventory", _source, data)
 			end)
 
-
-			local userWeapons <const> = {}
-			for _, weapon in pairs(USERS_WEAPONS.default) do
-				if weapon.propietary == sourceIdentifier and weapon.charId == sourceCharId and weapon.currInv == "default" and weapon.dropped == 0 then
-					userWeapons[#userWeapons + 1] = weapon
-				end
-			end
 			TriggerClientEvent("vorpInventory:giveLoadout", _source, userWeapons)
 
 			for id, _ in pairs(CUSTOM_INVENTORIES) do
@@ -2232,7 +2324,7 @@ local InventoryService <const> = {
 
 		if not SHARED_DATA.WEAPONS[weaponName]?.IsThrowable then return end
 
-		local weapon <const> = USERS_WEAPONS.default[weaponId]
+		local weapon <const> = getOwnedWeapon(_source, weaponId)
 		if not weapon then return end
 
 		if weapon:getName() ~= weaponName then return end
@@ -2297,7 +2389,7 @@ local InventoryService <const> = {
 	REMOVE_LASSO = function(weaponId, weaponName)
 		local _source <const> = source
 		if not CONFIG.REMOVE_LASSO then return end
-		local weapon <const> = USERS_WEAPONS.default[weaponId]
+		local weapon <const> = getOwnedWeapon(_source, weaponId)
 		if not weapon then return end
 
 		if weapon:getName() ~= weaponName then return end
@@ -2484,8 +2576,11 @@ local InventoryService <const> = {
 			end
 
 
-			local item = data.item
-			local amount = tonumber(data.number)
+			local isWeapon <const> = data.item.type == "item_weapon"
+			local itemId <const> = data.item.id
+			local amount <const> = isWeapon and 1 or toAmount(data.number)
+			if not amount then return end
+
 			local sourceCharacter = CORE.getUser(_source).getUsedCharacter
 			local sourceIdentifier = sourceCharacter.identifier
 			local sourceName = sourceCharacter.firstname .. ' ' .. sourceCharacter.lastname
@@ -2496,12 +2591,15 @@ local InventoryService <const> = {
 			local jobPerm = { data = tableJobs, job = job, grade = grade }
 			local charidPerm = { data = tableCharIds, charid = sourceCharIdentifier }
 			local CanMove = INVENTORY_SERVICE.SECONDARY.DOES_HAVE_PERMISSION(invId, jobPerm, charidPerm)
-			local IsBlackListed = INVENTORY_SERVICE.SECONDARY.CHECK_IS_BLACK_LISTED(invId, string.lower(item.name)) -- lower so we can checkitems and weapons
-
-
-			if not CanProceed(item, amount, sourceIdentifier, sourceName) then
-				return
+			local userInventory <const> = USERS_ITEMS.default[sourceIdentifier]
+			local item <const> = isWeapon and getOwnedWeapon(_source, itemId) or not isWeapon and userInventory and userInventory[itemId]
+			if not item or (not isWeapon and item:getCount() < amount) then
+				return print("Player: " .. sourceName .. " is trying to add items to a custom inventory that he does not have, possible Cheat!!")
 			end
+
+			local itemName <const> = item:getName()
+			local IsBlackListed = INVENTORY_SERVICE.SECONDARY.CHECK_IS_BLACK_LISTED(invId, string.lower(itemName)) -- lower so we can checkitems and weapons
+
 
 			if not IsBlackListed then
 				return CORE.NotifyObjective(_source, LANG.itemBlackListed, 5000)
@@ -2511,36 +2609,36 @@ local InventoryService <const> = {
 				return CORE.NotifyObjective(_source, LANG.noPermissionStorage, 5000)
 			end
 
-			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) then
+			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) or STORAGE_BUSY[invId] then
 				return
 			end
 
 			SV_UTILS.PROCESS.ADD_USER(_source)
 
-			if item.type == "item_weapon" then
+			if isWeapon then
 				if not CUSTOM_INVENTORIES[invId]:doesAcceptWeapons() then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return CORE.NotifyRightTip(_source, LANG.storageNoWeapons, 2000)
 				end
 
-				local canStore, message = INVENTORY_SERVICE.SECONDARY.CAN_STORE_WEAPON(sourceIdentifier, sourceCharIdentifier, invId, item.name, amount)
+				local canStore, message = INVENTORY_SERVICE.SECONDARY.CAN_STORE_WEAPON(sourceIdentifier, sourceCharIdentifier, invId, itemName, amount)
 				if not canStore then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return CORE.NotifyObjective(_source, message, 2000)
 				end
 
 				local query = "UPDATE loadout SET identifier = '', curr_inv = @invId, used = 0, used2 = 0 WHERE charidentifier = @charid AND id = @weaponId"
-				local params = { invId = invId, charid = sourceCharIdentifier, weaponId = item.id }
+				local params = { invId = invId, charid = sourceCharIdentifier, weaponId = itemId }
 				DB_SERVICE.ASYNC.UPDATE(query, params)
-				local weapon <const> = USERS_WEAPONS.default[item.id]
+				local weapon <const> = item
 				weapon:setCurrInv(invId)
 				weapon:setUsed(false)
 				weapon:setUsed2(false)
-				USERS_WEAPONS[invId][item.id] = weapon
-				USERS_WEAPONS.default[item.id] = nil
-				TriggerClientEvent("vorpCoreClient:subWeapon", _source, item.id)
+				USERS_WEAPONS[invId][itemId] = weapon
+				USERS_WEAPONS.default[itemId] = nil
+				TriggerClientEvent("vorpCoreClient:subWeapon", _source, itemId)
 				TriggerClientEvent("vorp_inventory:client:secondaryItemAdded", _source, {
-					id            = item.id,
+					id            = itemId,
 					name          = weapon:getName(),
 					label         = weapon:getCustomLabel() or weapon:getLabel() or weapon:getName(),
 					type          = "item_weapon",
@@ -2552,35 +2650,41 @@ local InventoryService <const> = {
 					used          = false,
 					used2         = false,
 				})
-				INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Move")
+				INVENTORY_SERVICE.LOGS.DISCORD(invId, itemName, amount, sourceName, "Move")
 				SV_UTILS.PROCESS.REMOVE_USER(_source)
 			else
-				local svItemCheck <const> = SV_UTILS.ITEMS.DOES_ITEM_EXIST(item.name, "MoveToSecondary")
-				if not svItemCheck then
-					return SV_UTILS.PROCESS.REMOVE_USER(_source)
-				end
-
-				if item.count and amount and item.count < amount then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return
-				end
-
-				local result, message = INVENTORY_SERVICE.SECONDARY.CAN_STORE_ITEM(sourceIdentifier, sourceCharIdentifier, invId, item.name, amount, item.metadata)
+				local metadata <const> = item:getMetadata()
+				local result, message = INVENTORY_SERVICE.SECONDARY.CAN_STORE_ITEM(sourceIdentifier, sourceCharIdentifier, invId, itemName, amount, metadata)
 				if not result then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return CORE.NotifyObjective(_source, message, 2000)
 				end
 
+				STORAGE_BUSY[invId] = true
+				local function finish()
+					STORAGE_BUSY[invId] = nil
+					SV_UTILS.PROCESS.REMOVE_USER(_source)
+				end
 
-				local info = { degradation = item.degradation, isPickup = false }
-				INVENTORY_SERVICE.ITEM.ADD(_source, invId, item.name, amount, item.metadata, info, function(itemAdded)
+				local info <const> = { degradation = item:getDegradation(), durability = item:getDurability(), isPickup = false }
+				local percentage <const> = item:getPercentage()
+				if not INVENTORY_SERVICE.ITEM.REMOVE(_source, "default", itemId, amount) then
+					return finish()
+				end
+				TriggerClientEvent("vorpInventory:removeItem", _source, itemId, amount)
+
+				INVENTORY_SERVICE.ITEM.ADD(_source, invId, itemName, amount, metadata, info, function(itemAdded)
 					if not itemAdded then
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-						return
+						info.percentage = percentage
+						INVENTORY_SERVICE.ITEM.ADD(_source, "default", itemName, amount, metadata, info, function(itemReturned)
+							if itemReturned then
+								TriggerClientEvent("vorpInventory:receiveItem", _source, itemName, itemReturned:getId(), amount, itemReturned:getMetadata(), itemReturned:getDegradation(), itemReturned:getPercentage(), itemReturned:getDurability())
+							end
+						end)
+						return finish()
 					end
-					INVENTORY_SERVICE.ITEM.REMOVE(_source, "default", item.id, amount)
-					TriggerEvent("vorp_inventory:Server:OnItemMovedToCustomInventory", { id = item.id, name = item.name, amount = amount, metadata = item.metadata }, invId, _source)
-					TriggerClientEvent("vorpInventory:removeItem", _source, item.id, amount)
+
+					TriggerEvent("vorp_inventory:Server:OnItemMovedToCustomInventory", { id = itemId, name = itemName, amount = amount, metadata = metadata }, invId, _source)
 
 					if itemAdded:getCount() > amount then
 						TriggerClientEvent("vorp_inventory:client:secondaryItemUpdated", _source, itemAdded:getId(), itemAdded:getCount())
@@ -2592,12 +2696,12 @@ local InventoryService <const> = {
 							type        = "item_standard",
 							metadata    = itemAdded:getMetadata(),
 							degradation = itemAdded:getDegradation(),
-							percentage  = itemAdded:getPercentage(),
+							percentage  = itemAdded:getCurrentPercentage(),
 							durability  = itemAdded:getDurability(),
 						})
 					end
-					INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Move")
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
+					INVENTORY_SERVICE.LOGS.DISCORD(invId, itemName, amount, sourceName, "Move")
+					finish()
 				end)
 			end
 		end,
@@ -2625,8 +2729,11 @@ local InventoryService <const> = {
 				return print("player:", GetPlayerName(_source), "tried to take items from:", invId, "when the inventory allowed id for this user is:" .. INVENTORY_IN_USE[_source] .. " possible Cheat!!")
 			end
 
-			local item = data.item
-			local amount = tonumber(data.number)
+			local isWeapon <const> = data.item.type == "item_weapon"
+			local itemId <const> = data.item.id
+			local amount <const> = isWeapon and 1 or toAmount(data.number)
+			if not amount then return end
+
 			local sourceCharacter = CORE.getUser(_source).getUsedCharacter
 			local sourceName = sourceCharacter.firstname .. ' ' .. sourceCharacter.lastname
 			local sourceIdentifier = sourceCharacter.identifier
@@ -2642,42 +2749,41 @@ local InventoryService <const> = {
 				return CORE.NotifyObjective(_source, LANG.noPermissionTake, 5000)
 			end
 
-			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) then
+			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) or STORAGE_BUSY[invId] then
 				return
 			end
 			SV_UTILS.PROCESS.ADD_USER(_source)
 
-			if item.type == "item_weapon" then
-				local canCarryWeapon = INVENTORY_API.MAIN.CAN_CARRY_WEAPON(_source, 1, nil, item.name)
-
-				if not canCarryWeapon then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return CORE.NotifyObjective(_source, LANG.fullInventory, 2000)
-				end
-
+			if isWeapon then
 				local userWeapons <const> = USERS_WEAPONS.default
-				local weapon              = userWeapons[item.id]
+				local weapon              = userWeapons[itemId]
 				if weapon then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return print(GetPlayerName(_source) .. " tried to take a weapon from:" .. invId .. ", but already has it on main inventory with the same ID:" .. item.id .. "Possible Cheat!!")
+					return print(GetPlayerName(_source) .. " tried to take a weapon from:" .. invId .. ", but already has it on main inventory with the same ID:" .. itemId .. "Possible Cheat!!")
 				end
 
 				local _userWeapons = USERS_WEAPONS[invId]
-				local _weapon = _userWeapons[item.id]
-				if not _weapon then
+				local _weapon = _userWeapons[itemId]
+				if not _weapon or (not CUSTOM_INVENTORIES[invId]:isShared() and _weapon.charId ~= sourceCharIdentifier) then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return print(GetPlayerName(_source) .. " tried to take a weapon from:" .. invId .. ", but ID doesnt exist Possible Cheat!!")
 				end
 
+				local itemName <const> = _weapon:getName()
+				if not INVENTORY_API.MAIN.CAN_CARRY_WEAPON(_source, 1, nil, itemName) then
+					SV_UTILS.PROCESS.REMOVE_USER(_source)
+					return CORE.NotifyObjective(_source, LANG.fullInventory, 2000)
+				end
+
 				local query = "UPDATE loadout SET curr_inv = 'default', charidentifier = @charid, identifier = @identifier WHERE id = @weaponId"
-				local params = { identifier = sourceIdentifier, weaponId = item.id, charid = sourceCharIdentifier }
+				local params = { identifier = sourceIdentifier, weaponId = itemId, charid = sourceCharIdentifier }
 				DB_SERVICE.ASYNC.UPDATE(query, params)
-				USERS_WEAPONS[invId][item.id]:setCurrInv("default")
-				USERS_WEAPONS.default[item.id] = USERS_WEAPONS[invId][item.id]
-				USERS_WEAPONS.default[item.id].propietary = sourceIdentifier
-				USERS_WEAPONS.default[item.id].charId = sourceCharIdentifier
-				USERS_WEAPONS[invId][item.id] = nil
-				weapon = USERS_WEAPONS.default[item.id]
+				USERS_WEAPONS[invId][itemId]:setCurrInv("default")
+				USERS_WEAPONS.default[itemId] = USERS_WEAPONS[invId][itemId]
+				USERS_WEAPONS.default[itemId].propietary = sourceIdentifier
+				USERS_WEAPONS.default[itemId].charId = sourceCharIdentifier
+				USERS_WEAPONS[invId][itemId] = nil
+				weapon = USERS_WEAPONS.default[itemId]
 				local name = weapon:getName()
 				local ammo = weapon:getAllAmmo()
 				local label = weapon:getLabel()
@@ -2688,45 +2794,47 @@ local InventoryService <const> = {
 				local components = weapon:getAllComponents()
 				local status = weapon:getStatus()
 
-				TriggerClientEvent("vorpInventory:receiveWeapon", _source, item.id, sourceIdentifier, name, ammo, label, serial, custom, _source, customDesc, weight, components, status)
-				TriggerClientEvent("vorp_inventory:client:secondaryItemRemoved", _source, item.id, "item_weapon")
-				INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Take")
+				TriggerClientEvent("vorpInventory:receiveWeapon", _source, itemId, sourceIdentifier, name, ammo, label, serial, custom, _source, customDesc, weight, components, status)
+				TriggerClientEvent("vorp_inventory:client:secondaryItemRemoved", _source, itemId, "item_weapon")
+				INVENTORY_SERVICE.LOGS.DISCORD(invId, itemName, amount, sourceName, "Take")
 				SV_UTILS.PROCESS.REMOVE_USER(_source)
 			else
-				if item.count and amount > item.count then
+				local storage <const> = CUSTOM_INVENTORIES[invId]:isShared() and USERS_ITEMS[invId] or USERS_ITEMS[invId][sourceIdentifier]
+				local item <const> = storage and storage[itemId]
+				if not item or amount > item:getCount() then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return print(GetPlayerName(_source) .. " tried to take an item from:" .. invId .. ", but the item count is less than the amount requested:" .. amount .. "Possible Cheat!!")
 				end
 
-				local _userInventory = USERS_ITEMS.default
-				local _item = _userInventory[sourceIdentifier]
-				if _item and _item[item.id] then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return print(GetPlayerName(_source) .. " tried to take an item from:" .. invId .. ", but already has it on main inventory with the same ID:" .. item.id .. "Possible Cheat!!")
-				end
-
-				local canCarryItem = INVENTORY_API.MAIN.CAN_CARRY_ITEM(_source, item.name, amount)
+				local itemName <const> = item:getName()
+				local metadata <const> = item:getMetadata()
+				local canCarryItem = INVENTORY_API.MAIN.CAN_CARRY_ITEM(_source, itemName, amount)
 				if not canCarryItem then
 					SV_UTILS.PROCESS.REMOVE_USER(_source)
 					return CORE.NotifyObjective(_source, LANG.cantCarryItemStack, 2000)
 				end
 
-				local info = { degradation = item.degradation, isPickup = false, percentage = item.percentage }
-				INVENTORY_SERVICE.ITEM.ADD(_source, "default", item.name, amount, item.metadata, info, function(itemAdded)
+				STORAGE_BUSY[invId] = true
+				local function finish()
+					STORAGE_BUSY[invId] = nil
+					SV_UTILS.PROCESS.REMOVE_USER(_source)
+				end
+
+				local info <const> = { degradation = item:getDegradation(), durability = item:getDurability(), isPickup = false, percentage = item:getCurrentPercentage() }
+				if not INVENTORY_SERVICE.ITEM.REMOVE(_source, invId, itemId, amount) then
+					return finish()
+				end
+
+				local remaining <const> = item:getCount()
+				INVENTORY_SERVICE.ITEM.ADD(_source, "default", itemName, amount, metadata, info, function(itemAdded)
 					if not itemAdded then
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
+						INVENTORY_SERVICE.ITEM.ADD(_source, invId, itemName, amount, metadata, info, function() end)
+						finish()
+						INVENTORY_SERVICE.INVENTORY.RELOAD(_source, invId)
 						return CORE.NotifyObjective(_source, LANG.cantAddItem, 2000)
 					end
 
-					local result = INVENTORY_SERVICE.ITEM.REMOVE(_source, invId, item.id, amount)
-					if not result then
-						print(GetPlayerName(_source) .. " tried to take an item from:" .. invId .. " tried to use nui dev tools to dupe items Possible Cheat!!")
-						INVENTORY_SERVICE.ITEM.REMOVE(_source, "default", itemAdded:getId(), itemAdded:getCount())
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-						return
-					end
-
-					TriggerEvent("vorp_inventory:Server:OnItemTakenFromCustomInventory", { id = itemAdded:getId(), name = item.name, amount = amount, metadata = itemAdded:getMetadata() }, invId, _source)
+					TriggerEvent("vorp_inventory:Server:OnItemTakenFromCustomInventory", { id = itemAdded:getId(), name = itemName, amount = amount, metadata = itemAdded:getMetadata() }, invId, _source)
 					TriggerClientEvent("vorpInventory:receiveItem", _source,
 						itemAdded:getName(),
 						itemAdded:getId(),
@@ -2736,184 +2844,175 @@ local InventoryService <const> = {
 						itemAdded:getPercentage(),
 						itemAdded:getDurability()
 					)
-					local remaining = (item.count or 0) - amount
 					if remaining <= 0 then
-						TriggerClientEvent("vorp_inventory:client:secondaryItemRemoved", _source, item.id, "item_standard")
+						TriggerClientEvent("vorp_inventory:client:secondaryItemRemoved", _source, itemId, "item_standard")
 					else
-						TriggerClientEvent("vorp_inventory:client:secondaryItemUpdated", _source, item.id, remaining)
+						TriggerClientEvent("vorp_inventory:client:secondaryItemUpdated", _source, itemId, remaining)
 					end
-					INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Take")
-
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
+					INVENTORY_SERVICE.LOGS.DISCORD(invId, itemName, amount, sourceName, "Take")
+					finish()
 				end)
 			end
 		end,
 
 		MOVE_TO_PLAYER = function(obj)
 			local _source = source
+			local session <const> = PLAYER_INVENTORY_SESSIONS[_source]
+			if not session then
+				return print("player:", GetPlayerName(_source), "did not open a player inventory through the server possible Cheat!!")
+			end
 
 			local data = json.decode(obj)
-			local item = data.item
-			local amount = tonumber(data.number)
+			local isWeapon <const> = data.item.type == "item_weapon"
+			local itemId <const> = data.item.id
+			local amount <const> = isWeapon and 1 or toAmount(data.number)
+			if not amount then return end
+
 			local sourceCharacter = CORE.getUser(_source).getUsedCharacter
 			local sourceName = sourceCharacter.firstname .. ' ' .. sourceCharacter.lastname
-			local invId = "default"
-			local target = data.info.target
+			local target <const> = session.target
 			local messages = {
 				weapons = LANG.weaponsLimitExceeded,
 				items = LANG.itemsLimitExceeded,
 				cooldown = LANG.cooldownMessage
 			}
 
-			if not CanProceed(item, amount, sourceCharacter.identifier, sourceName) then
-				return
+			local giver <const> = getCharacter(_source)
+			local giverInventory <const> = giver and USERS_ITEMS.default[giver.identifier]
+			local item <const> = isWeapon and getOwnedWeapon(_source, itemId) or not isWeapon and giverInventory and giverInventory[itemId]
+			if not item then return end
+
+			if not isWeapon and amount > item:getCount() then
+				return CORE.NotifyObjective(_source, LANG.notEnoughItems, 2000)
 			end
 
-			local IsBlackListed = PlayerBlackListedItems[string.lower(item.name)]
-
-			if IsBlackListed then
-				CORE.NotifyObjective(_source, LANG.blackListedMessage, 5000)
-				return
-			end
-
-			if not HandleLimits(item, amount, target, _source, messages) then
-				return
+			local itemName <const> = item:getName()
+			if session.blacklist[string.lower(itemName)] then
+				return CORE.NotifyObjective(_source, LANG.blackListedMessage, 5000)
 			end
 
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) then
 				return
 			end
+
+			if isWeapon then
+				if not INVENTORY_API.MAIN.CAN_CARRY_WEAPON(target, 1, nil, itemName) then
+					return CORE.NotifyObjective(_source, LANG.cantweapons, 2000)
+				end
+			elseif not INVENTORY_API.MAIN.CAN_CARRY_ITEM(target, itemName, amount) then
+				return CORE.NotifyObjective(_source, LANG.cantCarryItemStack, 2000)
+			end
+
+			if not HandleLimits({ type = isWeapon and "item_weapon" or "item_standard" }, amount, target, _source, messages) then
+				return
+			end
 			SV_UTILS.PROCESS.ADD_USER(_source)
 
-			if item.type == "item_weapon" then
-				INVENTORY_API.MAIN.CAN_CARRY_WEAPON(target, 1, function(res)
-					if res then
-						INVENTORY_API.MAIN.GIVE_WEAPON(target, item.id, _source, function(result)
-							if result then
-								INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
-								INVENTORY_SERVICE.LOGS.DISCORD("default", item.name, amount, sourceName, "Move")
-							end
-							SV_UTILS.PROCESS.REMOVE_USER(_source)
-						end)
-					else
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-						return CORE.NotifyObjective(_source, LANG.cantweapons, 2000)
+			if isWeapon then
+				if INVENTORY_API.MAIN.GIVE_WEAPON(target, itemId, _source) then
+					if item:getUsed() or item:getUsed2() then
+						item:setUsed(false)
+						item:setUsed2(false)
+						DB_SERVICE.ASYNC.UPDATE('UPDATE loadout SET used = 0, used2 = 0 WHERE id = @id', { id = itemId })
 					end
-				end, item.name)
-			else
-				if not item.count or not amount then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return
+					INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
+					INVENTORY_SERVICE.LOGS.DISCORD("default", itemName, 1, sourceName, "Move")
 				end
-
-				local res = INVENTORY_API.MAIN.CAN_CARRY_ITEM(target, item.name, amount)
-				if not res then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return CORE.NotifyObjective(_source, LANG.cantCarryItemStack, 2000)
-				end
-
-				if amount > item.count then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return CORE.NotifyObjective(_source, LANG.notEnoughItems, 2000)
-				end
-
-				INVENTORY_API.MAIN.ADD_ITEM(target, item.name, amount, item.metadata, function(result)
-					if result then
-						INVENTORY_API.MAIN.SUB_ITEM(_source, item.name, amount, item.metadata, function(result2)
-							if result2 then
-								SetTimeout(400, function()
-									INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
-									INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Move")
-									local metadataLabel = item.metadata?.label or item.label
-									CORE.NotifyRightTip(_source, LANG.movedToPlayer .. amount .. " " .. metadataLabel, 2000)
-									CORE.NotifyRightTip(target, LANG.itemGivenToPlayer .. " " .. metadataLabel, 2000)
-									SV_UTILS.PROCESS.REMOVE_USER(_source)
-								end)
-							else
-								SV_UTILS.PROCESS.REMOVE_USER(_source)
-							end
-						end, true)
-					else
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-					end
-				end, true, item.degradation)
+				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
+
+			local givenItem <const>, receivedItem <const> = transferItem(_source, target, itemId, amount)
+			if givenItem then
+				TriggerClientEvent("vorpCoreClient:subItem", _source, itemId, givenItem:getCount())
+				TriggerClientEvent("vorpCoreClient:addItem", target, receivedItem)
+				INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
+				INVENTORY_SERVICE.LOGS.DISCORD("default", itemName, amount, sourceName, "Move")
+
+				local metadataLabel <const> = givenItem:getMetadata()?.label or givenItem:getLabel()
+				CORE.NotifyRightTip(_source, LANG.movedToPlayer .. amount .. " " .. metadataLabel, 2000)
+				CORE.NotifyRightTip(target, LANG.itemGivenToPlayer .. " " .. metadataLabel, 2000)
+			end
+			SV_UTILS.PROCESS.REMOVE_USER(_source)
 		end,
 
 		TAKE_FROM_PLAYER = function(obj)
 			local _source = source
+			local session <const> = PLAYER_INVENTORY_SESSIONS[_source]
+			if not session then
+				return print("player:", GetPlayerName(_source), "did not open a player inventory through the server possible Cheat!!")
+			end
+
 			local data = json.decode(obj)
-			local item = data.item
-			local amount = tonumber(data.number)
+			local isWeapon <const> = data.item.type == "item_weapon"
+			local itemId <const> = data.item.id
+			local amount <const> = isWeapon and 1 or toAmount(data.number)
+			if not amount then return end
+
 			local sourceCharacter = CORE.getUser(_source).getUsedCharacter
 			local sourceName = sourceCharacter.firstname .. ' ' .. sourceCharacter.lastname
-			local invId = "default"
-			local target = data.info.target
-			local IsBlackListed = PlayerBlackListedItems[string.lower(item.name)]
+			local target <const> = session.target
 			local messages = {
 				weapons = LANG.weaponsLimitExceeded,
 				items = LANG.itemsLimitExceeded,
 				cooldown = LANG.cooldownMessage
 			}
 
-			if IsBlackListed then
-				CORE.NotifyObjective(_source, LANG.blackListedMessage, 5000)
-				return
+			local giver <const> = getCharacter(target)
+			local giverInventory <const> = giver and USERS_ITEMS.default[giver.identifier]
+			local item <const> = isWeapon and getOwnedWeapon(target, itemId) or not isWeapon and giverInventory and giverInventory[itemId]
+			if not item then return end
+
+			if not isWeapon and amount > item:getCount() then
+				return CORE.NotifyObjective(_source, LANG.notEnoughItems, 2000)
 			end
 
-			if not HandleLimits(item, amount, target, _source, messages) then
-				return
+			local itemName <const> = item:getName()
+			if session.blacklist[string.lower(itemName)] then
+				return CORE.NotifyObjective(_source, LANG.blackListedMessage, 5000)
 			end
 
 			if SV_UTILS.PROCESS.USER_IN_PROCESSING(_source) then
 				return
 			end
+
+			if isWeapon then
+				if not INVENTORY_API.MAIN.CAN_CARRY_WEAPON(_source, 1, nil, itemName) then
+					return CORE.NotifyObjective(_source, LANG.cantweapons, 2000)
+				end
+			elseif not INVENTORY_API.MAIN.CAN_CARRY_ITEM(_source, itemName, amount) then
+				return CORE.NotifyObjective(_source, LANG.cantCarryItemStack, 2000)
+			end
+
+			if not HandleLimits({ type = isWeapon and "item_weapon" or "item_standard" }, amount, target, _source, messages) then
+				return
+			end
 			SV_UTILS.PROCESS.ADD_USER(_source)
 
-			if item.type == "item_weapon" then
-				INVENTORY_API.MAIN.CAN_CARRY_WEAPON(_source, 1, function(res)
-					if res then
-						INVENTORY_API.MAIN.GIVE_WEAPON(_source, item.id, target, function(result)
-							if result then
-								INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
-								INVENTORY_SERVICE.LOGS.DISCORD("default", item.name, amount, sourceName, "Take")
-							end
-							SV_UTILS.PROCESS.REMOVE_USER(_source)
-						end)
-					else
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-						CORE.NotifyObjective(_source, LANG.cantweapons, 2000)
+			if isWeapon then
+				if INVENTORY_API.MAIN.GIVE_WEAPON(_source, itemId, target) then
+					if item:getUsed() or item:getUsed2() then
+						item:setUsed(false)
+						item:setUsed2(false)
+						DB_SERVICE.ASYNC.UPDATE('UPDATE loadout SET used = 0, used2 = 0 WHERE id = @id', { id = itemId })
 					end
-				end, item.name)
-			else
-				local res = INVENTORY_API.MAIN.CAN_CARRY_ITEM(_source, item.name, amount)
-				if not res then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return CORE.NotifyObjective(_source, LANG.cantCarryItemStack, 2000)
+					INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
+					INVENTORY_SERVICE.LOGS.DISCORD("default", itemName, 1, sourceName, "Take")
 				end
-
-				if amount > item.count then
-					SV_UTILS.PROCESS.REMOVE_USER(_source)
-					return CORE.NotifyObjective(_source, LANG.notEnoughItems, 2000)
-				end
-
-				INVENTORY_API.MAIN.ADD_ITEM(_source, item.name, amount, item.metadata, function(result)
-					if result then
-						INVENTORY_API.MAIN.SUB_ITEM(target, item.name, amount, item.metadata, function(result2)
-							if result2 then
-								INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
-								INVENTORY_SERVICE.LOGS.DISCORD(invId, item.name, amount, sourceName, "Take")
-								local metadataLabel = item.metadata?.label or item.label
-								CORE.NotifyRightTip(_source, LANG.takenFromPlayer .. " " .. amount .. " " .. metadataLabel, 2000)
-								CORE.NotifyRightTip(target, LANG.itemsTakenFromPlayer .. " " .. metadataLabel, 2000)
-							end
-							SV_UTILS.PROCESS.REMOVE_USER(_source)
-						end, true)
-					else
-						SV_UTILS.PROCESS.REMOVE_USER(_source)
-					end
-				end, true, item.degradation)
+				return SV_UTILS.PROCESS.REMOVE_USER(_source)
 			end
+
+			local givenItem <const>, receivedItem <const> = transferItem(target, _source, itemId, amount)
+			if givenItem then
+				TriggerClientEvent("vorpCoreClient:subItem", target, itemId, givenItem:getCount())
+				TriggerClientEvent("vorpCoreClient:addItem", _source, receivedItem)
+				INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", _source)
+				INVENTORY_SERVICE.LOGS.DISCORD("default", itemName, amount, sourceName, "Take")
+
+				local metadataLabel <const> = givenItem:getMetadata()?.label or givenItem:getLabel()
+				CORE.NotifyRightTip(_source, LANG.takenFromPlayer .. " " .. amount .. " " .. metadataLabel, 2000)
+				CORE.NotifyRightTip(target, LANG.itemsTakenFromPlayer .. " " .. metadataLabel, 2000)
+			end
+			SV_UTILS.PROCESS.REMOVE_USER(_source)
 		end,
 
 		ADD_ITEMS = function(id, items, charid, identifier)
@@ -3072,6 +3171,14 @@ local InventoryService <const> = {
 					DB_SERVICE.AWAIT.QUERY("UPDATE character_inventories SET amount = amount - @amount WHERE item_crafted_id = @id AND inventory_type = @inventory_type", { amount = amountToRemove, id = item.item_crafted_id, inventory_type = invId })
 				end
 
+				local cachedItem <const>, cachedInventory <const> = getCachedItem(invId, item.item_crafted_id)
+				if cachedItem then
+					cachedItem:quitCount(amountToRemove)
+					if cachedItem:getCount() == 0 then
+						cachedInventory[item.item_crafted_id] = nil
+					end
+				end
+
 				remainingAmount = remainingAmount - amountToRemove
 			end
 			return true
@@ -3180,6 +3287,12 @@ local InventoryService <const> = {
 				return false
 			end
 
+			local cachedItem <const> = getCachedItem(invId, item_crafted_id)
+			if cachedItem then
+				cachedItem:setCount(itemAmount)
+				cachedItem:setMetadata(type(metadata) == "string" and json.decode(metadata) or metadata)
+			end
+
 			if metadata and type(metadata) == "table" then
 				metadata = json.encode(metadata)
 			end
@@ -3189,8 +3302,6 @@ local InventoryService <const> = {
 			if metadata then
 				DB_SERVICE.ASYNC.UPDATE("UPDATE items_crafted SET metadata = @metadata WHERE id = @id", { metadata = metadata, id = item_crafted_id })
 			end
-
-			updateItemAmount(invId, nil, itemAmount, item_crafted_id, metadata)
 
 			return true
 		end,
@@ -3281,9 +3392,9 @@ local InventoryService <const> = {
 				local itemAmount <const> = itemData:getCount()
 				local itemNeeded <const> = needed[itemName]
 
-				if itemNeeded and itemAmount >= itemNeeded then
+				if itemNeeded and not found[itemName] and itemAmount >= itemNeeded then
 					found[itemName] = true
-					table.insert(idsToRemove, itemId)
+					table.insert(idsToRemove, { id = itemId, amount = itemNeeded })
 				end
 			end
 
@@ -3301,8 +3412,7 @@ local InventoryService <const> = {
 			local amount <const> = reward[itemName]
 
 			if not recipe.ISWEAPON then
-				local result <const> = INVENTORY_API.MAIN.ADD_ITEM(source, itemName, amount, {})
-				if not result then
+				if not SERVER_ITEMS[itemName] then
 					return cb(false)
 				end
 			else
@@ -3315,16 +3425,31 @@ local InventoryService <const> = {
 				if not canReceiveWeapon then
 					return cb(false)
 				end
+			end
 
-				-- add weapon to player
-				local result <const> = INVENTORY_API.MAIN.ADD_WEAPON(source, itemName, {}, {}, {})
-				if not result then
+			if SV_UTILS.PROCESS.USER_IN_PROCESSING(source) then
+				return cb(false)
+			end
+			SV_UTILS.PROCESS.ADD_USER(source)
+
+			for _, ingredient in ipairs(idsToRemove) do
+				local item <const> = userInventory[ingredient.id]
+				if not item or item:getCount() < ingredient.amount or not INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, ingredient.id, nil, nil, ingredient.amount) then
+					SV_UTILS.PROCESS.REMOVE_USER(source)
 					return cb(false)
 				end
 			end
 
-			for _, itemId in ipairs(idsToRemove) do
-				INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, itemId)
+			local result
+			if recipe.ISWEAPON then
+				result = INVENTORY_API.MAIN.ADD_WEAPON(source, itemName, {}, {}, {})
+			else
+				result = INVENTORY_API.MAIN.ADD_ITEM(source, itemName, amount, {})
+			end
+
+			SV_UTILS.PROCESS.REMOVE_USER(source)
+			if not result then
+				return cb(false)
 			end
 
 			return cb(true)
@@ -3336,6 +3461,10 @@ local InventoryService <const> = {
 
 INVENTORY_SERVICE = InventoryService
 
+AddEventHandler("vorp:SelectedCharacter", function(_, character)
+	LOADED_INVENTORIES[character.identifier] = nil
+	USERS_ITEMS.default[character.identifier] = nil
+end)
 
 CreateThread(function()
 	--AMMO IS ONLY UPDATED WHEN DATA HAVE CHANGED (TO AVOID UNNECESSARY UPDATES)

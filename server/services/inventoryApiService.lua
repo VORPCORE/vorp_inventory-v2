@@ -2,6 +2,10 @@
 local REGISTERED_ITEMS <const> = {}
 -- INVENTORY HANDLE USAGE
 INVENTORY_IN_USE               = {}
+-- STORAGES LOADING FROM DATABASE OR MOVING ITEMS
+STORAGE_BUSY                   = {}
+-- WHICH PLAYER INVENTORY WAS OPENED BY THE SERVER FOR EACH SOURCE
+PLAYER_INVENTORY_SESSIONS      = {}
 -- CONTAINS USABLE ITEMS FUNCTIONS
 USABLE_ITEMS                   = {}
 -- CONTAINS PLAYER ITEMS LIMIT FOR openPlayerInventory
@@ -466,15 +470,19 @@ local InventoryAPI = {
 				return respond(cb, false)
 			end
 
-			amount = amount or 1
+			amount = tonumber(amount or 1)
+			if not amount or amount <= 0 then
+				return respond(cb, false)
+			end
+
 			item:quitCount(amount)
 			local itemName <const> = item:getName()
 			local itemMetadata <const> = item:getMetadata()
 
 			if item:getCount() == 0 then
+				userInventory[item:getId()] = nil
 				DB_SERVICE.DELETE.ITEM(charIdentifier, item:getId())
 				TriggerClientEvent("vorpCoreClient:subItem", _source, item:getId(), 0)
-				userInventory[item:getId()] = nil
 			else
 				DB_SERVICE.SET.ITEM_AMOUNT(charIdentifier, item:getId(), item:getCount())
 				TriggerClientEvent("vorpCoreClient:subItem", _source, item:getId(), item:getCount())
@@ -503,7 +511,7 @@ local InventoryAPI = {
 			--* for items with metadata only
 			if metadata then
 				local itemFound <const> = SV_UTILS.ITEMS.GET_ITEM_BY_METADATA("default", identifier, name, metadata or {})
-				if not itemFound then return respond(cb, false) end
+				if not itemFound or (tonumber(amount) or 0) <= 0 then return respond(cb, false) end
 
 				local itemName <const> = itemFound:getName()
 				local itemMetadata <const> = itemFound:getMetadata()
@@ -1829,10 +1837,10 @@ local InventoryAPI = {
 	CLOSE_INVENTORY = function(source, id)
 		local _source <const> = source
 		if id and CUSTOM_INVENTORIES[id] then
-			if CUSTOM_INVENTORIES[id]:isInUse(_source) then
+			if INVENTORY_IN_USE[_source] ~= id then
 				return print("InventoryAPI.closeInventory: inventory is not in use by: ", _source, " To close it ID: ", id)
 			end
-			CUSTOM_INVENTORIES[id]:setInUse(_source, nil)
+			CUSTOM_INVENTORIES[id]:setInUse(false)
 			INVENTORY_IN_USE[_source] = nil
 			return TriggerClientEvent("vorp_inventory:CloseCustomInv", _source)
 		end
@@ -1855,15 +1863,15 @@ local InventoryAPI = {
 		if not character then return print("InventoryAPI.openInventory: source found with id: ", _source) end
 
 		-- is it being used by anyone else?
-		if CUSTOM_INVENTORIES[id]:isInUse() then
+		if CUSTOM_INVENTORIES[id]:isInUse() or STORAGE_BUSY[id] then
 			return CORE.NotifyObjective(_source, LANG.SomeoneUseing, 5000)
 		end
-		CUSTOM_INVENTORIES[id]:setInUse(true)
 		-- for player dropp event or inventory client close so we dont have to use loops
 		if INVENTORY_IN_USE[_source] then
 			return CORE.NotifyObjective(_source, LANG.AlreadyInUse, 5000)
 		end
 
+		CUSTOM_INVENTORIES[id]:setInUse(true)
 		INVENTORY_IN_USE[_source] = id
 
 		local identifier <const> = character.identifier
@@ -1918,8 +1926,10 @@ local InventoryAPI = {
 			if USERS_ITEMS[id] and #USERS_ITEMS[id] > 0 then
 				triggerAndReloadInventory()
 			else
+				STORAGE_BUSY[id] = true
 				DB_SERVICE.GET.SHARED_INVENTORY(id, function(inventory)
 					USERS_ITEMS[id] = createCharacterInventoryFromDB(inventory)
+					STORAGE_BUSY[id] = nil
 					triggerAndReloadInventory()
 				end)
 			end
@@ -1927,8 +1937,10 @@ local InventoryAPI = {
 			if USERS_ITEMS[id][identifier] then
 				triggerAndReloadInventory()
 			else
+				STORAGE_BUSY[id] = true
 				DB_SERVICE.GET.INVENTORY(charid, id, function(inventory)
 					USERS_ITEMS[id][identifier] = createCharacterInventoryFromDB(inventory)
+					STORAGE_BUSY[id] = nil
 					triggerAndReloadInventory()
 				end)
 			end
@@ -1946,8 +1958,6 @@ local InventoryAPI = {
 
 			INVENTORY_API.CLOSE_INVENTORY(target)
 			local charid <const> = targetCharacter.charIdentifier
-
-			PlayerBlackListedItems = data.blacklist or {}
 
 			if not PLAYER_INV_COOL_DOWN[source] then
 				PLAYER_INV_COOL_DOWN[source] = {}
@@ -1990,6 +2000,7 @@ local InventoryAPI = {
 			end
 
 			if allowWeapons or allowItems then
+				PLAYER_INVENTORY_SESSIONS[tonumber(source)] = { target = tonumber(target), blacklist = data.blacklist or {} }
 				INVENTORY_SERVICE.INVENTORY.RELOAD(target, "default", "player", source)
 				TriggerClientEvent("vorp_inventory:OpenPlayerInventory", source, title, charid, "player")
 			end
