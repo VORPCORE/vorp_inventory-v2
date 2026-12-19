@@ -221,21 +221,36 @@ if CONFIG.USE_RELOAD_SPEEDS then
     end
 
     local filePath <const> = GetResourcePath(GetCurrentResourceName()) .. "/files/reloadspeeds.meta"
-    local file <const>     = io.open(filePath, "w")
 
     local Content          = [[<?xml version="1.0" encoding="UTF-8"?>
     <Infos>
     ]]
 
+    -- sort the weapons so the file comes out the same on every start
+    local names = {}
     for weaponName, params in pairs(SHARED_DATA.WEAPONS) do
         if params.AnimReloadRate then
-            Content = Content .. getCWeaponInfo(weaponName, params)
+            names[#names + 1] = weaponName
         end
+    end
+    table.sort(names)
+
+    for _, weaponName in ipairs(names) do
+        Content = Content .. getCWeaponInfo(weaponName, SHARED_DATA.WEAPONS[weaponName])
     end
     Content = Content .. [[
     </Infos>
     ]]
 
+    -- only write when something changed, otherwise clients download the resource again
+    local current = io.open(filePath, "r")
+    if current then
+        local oldContent <const> = current:read("a")
+        current:close()
+        if oldContent == Content then return end
+    end
+
+    local file <const> = io.open(filePath, "w")
     if file then
         file:write(Content)
         file:close()
