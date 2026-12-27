@@ -159,10 +159,15 @@ if not CONFIG.MANUAL_WEAPON_RELOAD then
                 local isPetrol <const> = wepgroup == `GROUP_PETROLCAN`
 
                 if (isArmed or isThrownGroup or isPetrol) and not ismelee then
+                    local heldAmmoType = nil
+                    if isThrownGroup or isBowGroup or isPetrol then
+                        heldAmmoType = GetPedAmmoTypeFromWeapon(playerPedId, wephash) % 4294967296
+                    end
+
                     for ammo_type, value in pairs(PLAYER_AMMO_INFO.ammo) do
                         local ammoQty = GetPedAmmoByType(playerPedId, joaat(ammo_type))
 
-                        if (isThrownGroup or isBowGroup or isPetrol) and ammoQty == 1 then
+                        if heldAmmoType and joaat(ammo_type) % 4294967296 == heldAmmoType and ammoQty == 1 then
                             ammoQty = 0
                         end
 
