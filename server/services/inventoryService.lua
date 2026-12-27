@@ -855,7 +855,7 @@ local InventoryService <const> = {
 						sourceInventoryWeaponCount = INVENTORY_API.MAIN.GET_TOTAL_WEAPONS_COUNT(identifier, charId) + 1
 					end
 
-					if totalInvWeight <= invCapacity or sourceInventoryWeaponCount <= DefaultAmount then
+					if totalInvWeight <= invCapacity and sourceInventoryWeaponCount <= DefaultAmount then
 						local weaponObj <const> = PICKUPS.ITEMS[data.uid].obj
 
 						weapon:setDropped(0)
@@ -883,6 +883,8 @@ local InventoryService <const> = {
 							webhook = CONFIG.LOGS.webhook,
 							color = CONFIG.LOGS.colorweppickupd
 						})
+					else
+						CORE.NotifyRightTip(_source, LANG.fullInventoryWeapon, 2000)
 					end
 				else
 					CORE.NotifyRightTip(_source, LANG.fullInventoryWeapon, 2000)
