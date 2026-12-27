@@ -3281,8 +3281,8 @@ local InventoryService <const> = {
 				local itemAmount <const> = itemData:getCount()
 				local itemNeeded <const> = needed[itemName]
 
-				if itemNeeded and itemAmount >= itemNeeded then
-					found[itemName] = true
+				if itemNeeded and itemAmount >= itemNeeded and not found[itemName] then
+					found[itemName] = itemId
 					table.insert(idsToRemove, itemId)
 				end
 			end
@@ -3301,6 +3301,10 @@ local InventoryService <const> = {
 			local amount <const> = reward[itemName]
 
 			if not recipe.ISWEAPON then
+				if not INVENTORY_API.MAIN.CAN_CARRY_ITEM(source, itemName, amount) then
+					CORE.NotifyObjective(source, LANG.cantCarryItemStack, 2000)
+					return cb(false)
+				end
 				local result <const> = INVENTORY_API.MAIN.ADD_ITEM(source, itemName, amount, {})
 				if not result then
 					return cb(false)
@@ -3323,8 +3327,8 @@ local InventoryService <const> = {
 				end
 			end
 
-			for _, itemId in ipairs(idsToRemove) do
-				INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, itemId)
+			for itemName, itemId in pairs(found) do
+				INVENTORY_API.MAIN.SUB_ITEM_BY_ID(source, itemId, nil, nil, needed[itemName])
 			end
 
 			return cb(true)
