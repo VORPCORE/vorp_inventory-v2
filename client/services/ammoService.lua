@@ -7,6 +7,12 @@ local LIB <const>       = Import "events"
 local EVENT <const>     = LIB.Events
 AMMO_LOADED             = false
 
+-- rounds the second barrel of a weapon holds (LeMat shotgun barrel), nil for normal ammo
+local function getBarrelSize(weaponHash, ammoTypeName)
+    local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[weaponHash]
+    return secondBarrel and secondBarrel[ammoTypeName]
+end
+
 local Ammo <const>      = {
     ADD_AMMO_TO_PED = function(ammoData)
         Wait(2000)
@@ -114,6 +120,19 @@ local Ammo <const>      = {
             addType(ammoType)
         end
 
+        -- ammo of the second barrel is not in the weapon group (LeMat shotgun shells)
+        local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(weaponName)]
+        if secondBarrel then
+            for ammoType, _ in pairs(secondBarrel) do
+                local beltAmount <const> = PLAYER_AMMO_INFO.ammo[ammoType]
+                local hasAmmo <const> = (beltAmount and beltAmount > 0) or weapon:getAmmo(ammoType) > 0
+                if hasAmmo and not seen[ammoType] then
+                    seen[ammoType] = true
+                    ammoAllowed[#ammoAllowed + 1] = ammoType
+                end
+            end
+        end
+
         return ammoAllowed
     end,
     -- WEAPON DIDNT HAVE THIS AMMO ADDED TO IT SO WE MUST ADD TO WEAPON AND THE AMOUNT
@@ -127,7 +146,10 @@ local Ammo <const>      = {
 
         local weaponHash <const> = joaat(weaponName)
 
-        SetPedAmmo(CACHE.Ped, weaponHash, amount)
+        -- SetPedAmmo fills the active ammo type, for a second barrel that would be the revolver ammo
+        if not getBarrelSize(weaponHash, ammoTypeName) then
+            SetPedAmmo(CACHE.Ped, weaponHash, amount)
+        end
         SetPedAmmoByType(CACHE.Ped, joaat(ammoTypeName), amount)
         SetAmmoTypeForPedWeapon(CACHE.Ped, joaat(weaponName), joaat(ammoTypeName))
 
@@ -215,6 +237,15 @@ else
         [`WEAPON_BOW`] = true,
         [`WEAPON_BOW_IMPROVED`] = true,
     }
+
+    -- one weapon can fire two ammo types (LeMat), send the shots of the old type before counting the new one
+    local function sendShotsOnAmmoChange(weaponId, ammoTypeName)
+        local pending <const> = WEAPONS_UPDATE[weaponId]
+        if pending and pending.ammoTypeName ~= ammoTypeName then
+            TriggerServerEvent("vorpinventory:updateweapons", { [weaponId] = pending })
+            WEAPONS_UPDATE[weaponId] = nil
+        end
+    end
 
     local function getAmmoFromGunbelt(ammoTypeName)
         local ammoInBelt <const> = PLAYER_AMMO_INFO.ammo[ammoTypeName]
@@ -392,6 +423,7 @@ else
             NUI_SERVICE.INVENTORY.UPDATE_WEAPON(weaponId)
         end
 
+        sendShotsOnAmmoChange(weaponId, ammoTypeName)
         local fired <const> = WEAPONS_UPDATE[weaponId] and WEAPONS_UPDATE[weaponId].fired or 0
         local maxAmmoInClip <const> = not BOWS[weaponHash] and GetMaxAmmoInClip(playerPedId, weaponHash, true) or userWeapon and userWeapon:getDefaultClipSize() or 0
         WEAPONS_UPDATE[weaponId] = { ammoTypeName = ammoTypeName, fired = math.min(fired + 1, maxAmmoInClip) }
@@ -444,7 +476,7 @@ else
         if not ammoTypeName then return nil end
 
         local _, ammoInClip = GetAmmoInClip(CACHE.Ped, weaponHash)
-        local maxAmmoInClip <const> = GetMaxAmmoInClip(CACHE.Ped, weaponHash, true)
+        local maxAmmoInClip <const> = getBarrelSize(weaponHash, ammoTypeName) or GetMaxAmmoInClip(CACHE.Ped, weaponHash, true)
         local roundsNeeded <const> = math.max(0, maxAmmoInClip - ammoInClip)
         if roundsNeeded == 0 then return nil end
 
@@ -489,7 +521,11 @@ else
             end
         else
             isBeltsEmpty = false
-            SetPedAmmo(CACHE.Ped, entry.weaponHash, GetMaxAmmoInClip(CACHE.Ped, entry.weaponHash, true))
+            if getBarrelSize(entry.weaponHash, entry.ammoTypeName) then
+                SetPedAmmoByType(CACHE.Ped, joaat(entry.ammoTypeName), entry.maxAmmoInClip)
+            else
+                SetPedAmmo(CACHE.Ped, entry.weaponHash, GetMaxAmmoInClip(CACHE.Ped, entry.weaponHash, true))
+            end
 
             if entry.weaponId > 0 then
                 local userWeapon <const> = PLAYER_INVENTORY.WEAPONS[entry.weaponId]
@@ -635,6 +671,7 @@ else
                                                 NUI_SERVICE.INVENTORY.UPDATE_WEAPON(weaponId)
                                             end
 
+                                            sendShotsOnAmmoChange(weaponId, ammoTypeName)
                                             local fired <const> = WEAPONS_UPDATE[weaponId] and WEAPONS_UPDATE[weaponId].fired or 0
 
                                             local maxAmmoInClip <const> = not BOWS[CACHE.Weapon] and GetMaxAmmoInClip(playerPedId, wephash, true) or userWeapon and userWeapon:getDefaultClipSize() or 0
