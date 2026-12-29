@@ -251,6 +251,13 @@ SHARED_DATA.AMMO_TYPES     = {
     },
 }
 
+-- weapons with a second barrel: ammo type = how many rounds that barrel holds
+SHARED_DATA.SECOND_BARREL  = {
+    [`WEAPON_REVOLVER_LEMAT`] = {
+        AMMO_SHOTGUN = 1,
+    },
+}
+
 -- hash to name string
 SHARED_DATA.AMMO_TYPE_HASH = {
 

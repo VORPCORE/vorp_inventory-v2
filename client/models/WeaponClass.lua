@@ -722,7 +722,9 @@ local Weapon <const> = LIB.Class:Create({
 				self.ammo[type] = amount
 			end
 			if self.defaultClipSize > 0 then
-				self.ammo[type] = math.min(self.ammo[type] + amount, self.defaultClipSize)
+				local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(self.name)]
+				local clipSize <const> = secondBarrel and secondBarrel[type] or self.defaultClipSize
+				self.ammo[type] = math.min(self.ammo[type] + amount, clipSize)
 			else
 				self.ammo[type] = self.ammo[type] + amount
 			end
@@ -757,8 +759,10 @@ local Weapon <const> = LIB.Class:Create({
 				return
 			end
 
+			local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(self.name)]
+
 			for type, amount in pairs(self.ammo) do
-				if SHARED_DATA.AMMO_TYPE_HASH[joaat(type)] then
+				if SHARED_DATA.AMMO_TYPE_HASH[joaat(type)] and not (secondBarrel and secondBarrel[type]) then
 					SetAmmoTypeForPedWeapon(CACHE.Ped, joaat(self.name), joaat(type))
 					SetPedAmmoByType(CACHE.Ped, joaat(type), amount)
 					local bows <const> = { [`WEAPON_BOW`] = true, [`WEAPON_BOW_IMPROVED`] = true }
@@ -790,6 +794,16 @@ local Weapon <const> = LIB.Class:Create({
 						elseif ammoInWeapon > amount then
 							RemoveAmmoFromPedByType(CACHE.Ped, joaat(type), ammoInWeapon - amount, `REMOVE_REASON_DROPPED`)
 						end
+					end
+				end
+			end
+
+			-- second barrel (LeMat shotgun) only gets its rounds, it is never set as active ammo type
+			if secondBarrel then
+				for type, size in pairs(secondBarrel) do
+					if self.ammo[type] then
+						self.ammo[type] = math.min(self.ammo[type], size)
+						SetPedAmmoByType(CACHE.Ped, joaat(type), self.ammo[type])
 					end
 				end
 			end

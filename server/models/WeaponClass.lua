@@ -194,7 +194,9 @@ local Weapon <const> = LIB.Class:Create({
 			end
 
 			if self.defaultClipSize > 0 then
-				self.ammo[type] = math.min(self.ammo[type] + amount, self.defaultClipSize)
+				local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(self.name)]
+				local clipSize <const> = secondBarrel and secondBarrel[type] or self.defaultClipSize
+				self.ammo[type] = math.min(self.ammo[type] + amount, clipSize)
 			else
 				self.ammo[type] = self.ammo[type] + amount
 			end
