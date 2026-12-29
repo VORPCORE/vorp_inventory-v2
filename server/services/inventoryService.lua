@@ -1621,7 +1621,9 @@ local InventoryService <const> = {
 			local userAmmoData <const> = USERS_AMMO_DATA[_source]
 			if not userAmmoData then return print("user ammo data not found :", _source) end
 
-			if amount > weapon:getDefaultClipSize() then
+			local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(weapon:getName())]
+			local clipSize <const> = secondBarrel and secondBarrel[ammoType] or weapon:getDefaultClipSize()
+			if amount > clipSize then
 				return print("cant take more than max clip size :", "for weapon :", weapon:getName())
 			end
 
@@ -1668,7 +1670,9 @@ local InventoryService <const> = {
 				return print("not enough ammo in belt :", ammoType, "player :", GetPlayerName(_source))
 			end
 
-			local amountToLoad <const> = math.min(weapon:getDefaultClipSize(), beltAmount)
+			local secondBarrel <const> = SHARED_DATA.SECOND_BARREL[joaat(weapon:getName())]
+			local clipSize <const> = secondBarrel and secondBarrel[ammoType] or weapon:getDefaultClipSize()
+			local amountToLoad <const> = math.min(clipSize, beltAmount)
 
 			weapon:addAmmoToClip(ammoType, amountToLoad)
 			userAmmoData.ammo[ammoType] = math.max(0, beltAmount - amountToLoad)
